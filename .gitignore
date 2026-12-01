@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+results/
+
+# the 277 MB original dataset is too big for GitHub; recreate it with scripts/download_dataset.py
+dataset/original/*.json
