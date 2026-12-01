@@ -2,14 +2,16 @@ import json
 import tempfile
 import threading
 import unittest
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 from llm_endpoint.dataset import DEFAULT_DATASET, build_pairs, load_haystacks
 from llm_endpoint.replay import MATCH, PASSTHROUGH, REPEAT, ReplayState
-from llm_endpoint.server import Config, build_server, split_text
+from llm_endpoint.auth import AuthError, generate_key, validate_key_strength, verify
+from llm_endpoint.openai_format import split_text
+from llm_endpoint.server import Settings, create_app
 
 LONG_A = "Tell me everything about the history of the Roman aqueduct system and how it was built."
 LONG_B = "What materials did the engineers use for the channels, and how did they keep the water clean?"
@@ -104,71 +106,141 @@ class FakeUpstream(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def do_POST(self):  # noqa: N802
-        n = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(n)
-        body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "from-upstream"}}],
-                           "auth_seen": self.headers.get("Authorization")}).encode()
+    def _send(self, obj):
+        body = json.dumps(obj).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):  # noqa: N802
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self._send({"choices": [{"message": {"role": "assistant", "content": "from-upstream"}}],
+                    "auth_seen": self.headers.get("Authorization")})
 
     def do_GET(self):  # noqa: N802
-        body = b'{"object":"list","data":[{"id":"real-model"}]}'
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send({"object": "list", "data": [{"id": "real-model"}]})
 
 
-def start(server):
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return f"http://127.0.0.1:{server.server_address[1]}"
+API_KEY = "test-api-key-0123456789"
+ADMIN_KEY = "test-admin-key-0123456789"
+BEARER = {"Authorization": f"Bearer {API_KEY}"}
+ADMIN = {"Authorization": f"Bearer {ADMIN_KEY}"}
 
 
-def call(url, path, payload=None, headers=None, method=None):
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url + path, data=data, method=method or ("POST" if data else "GET"),
-                                 headers={"Content-Type": "application/json", **(headers or {})})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as r:
-            return r.status, r.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+class AppTestCase(unittest.TestCase):
+    """Builds the app around the synthetic dataset and a fake upstream."""
+    api_key = API_KEY
+    admin_key = ADMIN_KEY
+    upstream_auth = "Bearer real-upstream-key"
 
-
-class EndToEndTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
-        up_url = start(self.upstream)
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        up_url = f"http://127.0.0.1:{self.upstream.server_address[1]}"
         state = ReplayState(load_haystacks(synthetic_dataset_file(Path(self.tmp.name))))
         self.log = Path(self.tmp.name) / "log.jsonl"
-        cfg = Config(state, up_url, "Bearer real-key", "s3cret", self.log, 10, 0, [])
-        self.server = build_server("127.0.0.1", 0, cfg)
-        self.url = start(self.server)
+        self.app = create_app(Settings(state, up_url, self.upstream_auth, self.api_key, self.admin_key,
+                                       self.log, 10, 0, []))
+        self.client = TestClient(self.app)
+        self.client.__enter__()  # runs the lifespan (creates the upstream HTTP client)
 
     def tearDown(self):
-        self.server.shutdown()
+        self.client.__exit__(None, None, None)
         self.upstream.shutdown()
+        self.upstream.server_close()
         self.tmp.cleanup()
 
+    def chat(self, user_text, headers=BEARER, **extra):
+        return self.client.post("/v1/chat/completions", headers=headers,
+                                json={"model": "m", "messages": msgs(user_text), **extra})
+
+
+class AuthTests(AppTestCase):
+    def test_health_is_open(self):
+        self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_model_routes_need_the_api_key(self):
+        for headers in ({}, {"Authorization": "Bearer wrong-key-0123456789"}, {"Authorization": API_KEY},
+                        {"Authorization": "Basic abc"}):
+            r = self.chat(LONG_A, headers=headers)
+            self.assertEqual(r.status_code, 401, headers)
+            self.assertEqual(r.json()["error"]["code"], "invalid_api_key")
+            self.assertEqual(r.headers["www-authenticate"], "Bearer")
+        self.assertEqual(self.client.get("/v1/models").status_code, 401)
+        self.assertEqual(self.client.get("/v1/models", headers=BEARER).status_code, 200)
+
+    def test_rejected_request_does_not_touch_replay_state(self):
+        self.client.post("/admin/start", headers=ADMIN, json={"haystack_id": "H1"})
+        self.chat(LONG_A, headers={})
+        self.assertEqual(self.client.get("/admin/state", headers=ADMIN).json()["next_turn"], 0)
+
+    def test_separate_admin_key(self):
+        body = {"haystack_id": "H1"}
+        self.assertEqual(self.client.post("/admin/start", json=body).status_code, 401)
+        self.assertEqual(self.client.post("/admin/start", headers=BEARER, json=body).status_code, 401)  # api key is not enough
+        self.assertEqual(self.client.post("/admin/start", headers=ADMIN, json=body).status_code, 200)
+        self.assertEqual(self.chat(LONG_A, headers=ADMIN).status_code, 401)  # admin key is not an api key
+        self.assertEqual(self.client.get("/admin/state", headers=BEARER).status_code, 401)
+
+    def test_client_key_is_not_forwarded_upstream(self):
+        r = self.chat("What degree did I graduate with?")  # unmatched -> upstream
+        self.assertEqual(r.json()["auth_seen"], "Bearer real-upstream-key")
+
+
+class AuthWithoutUpstreamKeyTests(AppTestCase):
+    upstream_auth = None
+
+    def test_no_authorization_header_goes_upstream_at_all(self):
+        self.assertIsNone(self.chat("What degree did I graduate with?").json()["auth_seen"])
+
+
+class AdminFallsBackToApiKeyTests(AppTestCase):
+    admin_key = None
+
+    def test_admin_uses_the_api_key_when_there_is_no_admin_key(self):
+        self.assertEqual(self.client.post("/admin/start", headers=BEARER, json={"haystack_id": "H1"}).status_code, 200)
+        self.assertEqual(self.client.post("/admin/start", json={"haystack_id": "H1"}).status_code, 401)
+
+
+class NoAuthModeTests(AppTestCase):
+    api_key = None
+    admin_key = None
+
+    def test_everything_is_open(self):
+        self.assertEqual(self.client.post("/admin/start", json={"haystack_id": "H1"}).status_code, 200)
+        self.assertEqual(self.chat(LONG_A, headers={}).status_code, 200)
+
+
+class AuthUnitTests(unittest.TestCase):
+    def test_verify(self):
+        self.assertTrue(verify(None, None))
+        self.assertTrue(verify("k" * 20, "k" * 20))
+        self.assertFalse(verify("k" * 20, "j" * 20))
+        self.assertFalse(verify(None, "k" * 20))
+        self.assertFalse(verify("", "k" * 20))
+        self.assertTrue(verify("\u00e9" * 20, "\u00e9" * 20))
+
+    def test_generate_and_strength(self):
+        k1, k2 = generate_key(), generate_key()
+        self.assertNotEqual(k1, k2)
+        validate_key_strength(k1, "K")
+        with self.assertRaises(ValueError):
+            validate_key_strength("short", "K")
+
+
+class ReplayOverHttpTests(AppTestCase):
     def test_full_flow(self):
-        self.assertEqual(call(self.url, "/health")[0], 200)
-        self.assertEqual(call(self.url, "/admin/start", {"haystack_id": "H1"})[0], 401)  # token required
-        auth = {"X-Admin-Token": "s3cret"}
-        self.assertEqual(call(self.url, "/admin/start", {"haystack_id": "nope"}, auth)[0], 404)
-        self.assertEqual(call(self.url, "/admin/start", {"haystack_id": "H1"}, auth)[0], 200)
+        self.assertEqual(self.client.post("/admin/start", headers=ADMIN, json={"haystack_id": "nope"}).status_code, 404)
+        self.assertEqual(self.client.post("/admin/start", headers=ADMIN, json={"haystack_id": "H1"}).status_code, 200)
 
         # streamed replay, exact text back
-        code, body = call(self.url, "/v1/chat/completions",
-                          {"model": "m", "stream": True, "stream_options": {"include_usage": True},
-                           "messages": msgs(LONG_A)})
-        self.assertEqual(code, 200)
-        frames = [f[6:] for f in body.split("\n\n") if f.startswith("data: ")]
+        r = self.chat(LONG_A, stream=True, stream_options={"include_usage": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.headers["content-type"].startswith("text/event-stream"))
+        frames = [f[6:] for f in r.text.split("\n\n") if f.startswith("data: ")]
         self.assertEqual(frames[-1], "[DONE]")
         chunks = [json.loads(f) for f in frames[:-1]]
         text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
@@ -178,24 +250,34 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("usage", chunks[-1])
 
         # non-streaming replay
-        code, body = call(self.url, "/v1/chat/completions", {"model": "m", "messages": msgs("ok")})
-        self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "Reply ok")
+        self.assertEqual(self.chat("ok").json()["choices"][0]["message"]["content"], "Reply ok")
 
-        # unmatched request goes to the upstream with the upstream's key
-        code, body = call(self.url, "/v1/chat/completions",
-                          {"model": "m", "messages": msgs("What degree did I graduate with?")},
-                          {"Authorization": "Bearer placeholder"})
-        self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "from-upstream")
-        self.assertEqual(json.loads(body)["auth_seen"], "Bearer real-key")
+        # unmatched request goes to the upstream
+        self.assertEqual(self.chat("What degree did I graduate with?").json()["choices"][0]["message"]["content"],
+                         "from-upstream")
+        self.assertIn("real-model", self.client.get("/v1/models", headers=BEARER).text)
 
-        # models list comes from the upstream
-        self.assertIn("real-model", call(self.url, "/v1/models")[1])
-
-        state = json.loads(call(self.url, "/admin/state", headers=auth)[1])
+        state = self.client.get("/admin/state", headers=ADMIN).json()
         self.assertEqual((state["next_turn"], state["stats"]["match"], state["stats"]["passthrough_unmatched"]),
                          (2, 2, 1))
         records = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([r["decision"] for r in records], ["match", "match", "passthrough"])
+
+    def test_unparseable_body_is_forwarded(self):
+        r = self.client.post("/v1/chat/completions", headers=BEARER, content=b"not json")
+        self.assertEqual(r.json()["auth_seen"], "Bearer real-upstream-key")
+
+
+class NoUpstreamTests(unittest.TestCase):
+    def test_unmatched_gets_502_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = ReplayState(load_haystacks(synthetic_dataset_file(Path(d))))
+            state.start("H1")
+            app = create_app(Settings(state, None, None, API_KEY, None, Path(d) / "l.jsonl", 10, 0, []))
+            with TestClient(app) as c:
+                r = c.post("/v1/chat/completions", headers=BEARER, json={"model": "m", "messages": msgs("hello?")})
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.json()["error"]["code"], "no_upstream")
 
 
 @unittest.skipUnless(DEFAULT_DATASET.exists(), "final dataset not built")

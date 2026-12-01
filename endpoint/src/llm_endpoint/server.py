@@ -1,214 +1,189 @@
-"""Fake chat-completions endpoint that replays the assistant side of a LongMemEval haystack.
+"""Fake chat-completions endpoint (FastAPI) that replays the assistant side of a LongMemEval haystack.
 
 Run (venv active):
+    export LLM_ENDPOINT_API_KEY=$(python -m llm_endpoint.server --gen-key)
     python -m llm_endpoint.server --upstream http://127.0.0.1:9000 --log-file results/endpoint.jsonl
-    python -m llm_endpoint.server --check-dataset          # print what each haystack looks like, then exit
+    python -m llm_endpoint.server --check-dataset        # print what each haystack looks like, then exit
+    python -m llm_endpoint.server --no-auth              # local testing only: no key required
 
-API
+Routes
     POST /v1/chat/completions   OpenAI-compatible, streaming (SSE) or not.
-                                Next haystack turn -> stored assistant text. Anything else -> upstream.
-    GET  /v1/models             forwarded to the upstream if there is one, else a one-model list.
+                                The next haystack turn gets the stored assistant text; anything else goes upstream.
+    GET  /v1/models             forwarded to the upstream if there is one, else a one-model list
     POST /admin/start           {"haystack_id": "H1"}  begin replaying that haystack from turn 0
     POST /admin/stop            stop replaying (everything passes through)
     GET  /admin/state           pointer, totals and counters
-    GET  /health
-The admin routes can be protected with a token: set the env var named by --admin-token-env and send
-the same value in the `X-Admin-Token` header.
+    GET  /health                open, no key needed
+    GET  /docs                  interactive API page (use the "Authorize" button to enter the key)
 
-The server binds to 127.0.0.1 by default. It speaks plain HTTP and has no TLS.
+Authentication: a static API key. Clients send `Authorization: Bearer <key>`. The key is read from the env
+var LLM_ENDPOINT_API_KEY. /admin/* can use a separate key from LLM_ENDPOINT_ADMIN_KEY (if set, the normal
+key does NOT open the admin routes). The server refuses to start without a key unless --no-auth is given.
+The client's key is never forwarded to the upstream; use --upstream-auth-env for the upstream's own key.
+
+The server binds to 127.0.0.1 by default and speaks plain HTTP (no TLS).
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
 import threading
 import time
-import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
+import uvicorn
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
+
 from . import passthrough
+from .auth import AuthError, generate_key, validate_key_strength, verify
 from .dataset import DEFAULT_DATASET, load_haystacks, summarize
-from .replay import MATCH, REPEAT, ReplayState, message_text
+from .openai_format import completion_json, sse_events, usage_estimate
+from .replay import MATCH, REPEAT, ReplayState
+
+DEFAULT_API_KEY_ENV = "LLM_ENDPOINT_API_KEY"
+DEFAULT_ADMIN_KEY_ENV = "LLM_ENDPOINT_ADMIN_KEY"
 
 
-# ---------- OpenAI response formats ----------
-def split_text(text: str, n: int) -> list[str]:
-    """Split into pieces of at most n characters without losing or changing any character."""
-    return [text[i:i + n] for i in range(0, len(text), n)] or [""]
+@dataclass
+class Settings:
+    state: ReplayState
+    upstream: str | None = None
+    upstream_auth: str | None = None      # full Authorization header value to send upstream
+    api_key: str | None = None            # None = auth disabled
+    admin_key: str | None = None          # None = admin routes use api_key
+    log_file: Path | None = None
+    chunk_chars: int = 200
+    delay_ms: int = 0
+    summary: list | None = None
 
 
-def usage_estimate(messages: list[dict], reply: str) -> dict:
-    prompt = sum(len(message_text(m)) for m in messages) // 4
-    completion = len(reply) // 4
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
+class StartRequest(BaseModel):
+    haystack_id: str
 
 
-def sse_events(model: str, text: str, chunk_chars: int, usage: dict | None):
-    cid, created = "chatcmpl-replay-" + uuid.uuid4().hex[:16], int(time.time())
-
-    def frame(delta: dict, finish: str | None = None) -> str:
-        obj = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-        return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
-
-    yield frame({"role": "assistant", "content": ""})
-    for piece in split_text(text, chunk_chars):
-        yield frame({"content": piece})
-    yield frame({}, "stop")
-    if usage is not None:
-        obj = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-               "choices": [], "usage": usage}
-        yield "data: " + json.dumps(obj) + "\n\n"
-    yield "data: [DONE]\n\n"
+def error_body(message: str, code: str) -> dict:
+    return {"error": {"message": message, "type": "invalid_request_error", "code": code}}
 
 
-def completion_json(model: str, text: str, usage: dict) -> dict:
-    return {"id": "chatcmpl-replay-" + uuid.uuid4().hex[:16], "object": "chat.completion",
-            "created": int(time.time()), "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-            "usage": usage}
+def create_app(s: Settings) -> FastAPI:
+    log_lock = threading.Lock()
 
-
-# ---------- HTTP handler ----------
-class Config:
-    def __init__(self, state: ReplayState, upstream: str | None, upstream_auth: str | None,
-                 admin_token: str | None, log_file: Path | None, chunk_chars: int, delay_ms: int, summary: list):
-        self.state, self.upstream, self.upstream_auth = state, upstream, upstream_auth
-        self.admin_token, self.log_file, self.chunk_chars, self.delay_ms = admin_token, log_file, chunk_chars, delay_ms
-        self.summary = summary
-        self._log_lock = threading.Lock()
-
-    def log(self, record: dict) -> None:
-        record = {"ts": round(time.time(), 3), **record}
-        line = json.dumps(record, ensure_ascii=False)
-        with self._log_lock:
-            if self.log_file:
-                with open(self.log_file, "a", encoding="utf-8") as f:
+    def log(record: dict) -> None:
+        line = json.dumps({"ts": round(time.time(), 3), **record}, ensure_ascii=False)
+        with log_lock:
+            if s.log_file:
+                with open(s.log_file, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
             else:
                 print(line, file=sys.stderr, flush=True)
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.client = httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=10.0)) if s.upstream else None
+        yield
+        if app.state.client:
+            await app.state.client.aclose()
 
-def make_handler(cfg: Config):
-    class Handler(BaseHTTPRequestHandler):
-        # HTTP/1.0 on purpose: the connection closes after each response, so streamed bodies need no framing.
-        server_version = "llm-endpoint-replay/0.1"
+    app = FastAPI(title="llm_endpoint (LongMemEval replay)", version="0.2.0", lifespan=lifespan)
+    bearer = HTTPBearer(auto_error=False, description="Static API key")  # also adds "Authorize" to /docs
 
-        def log_message(self, *args):  # silence the default access log; we write our own
-            pass
+    @app.exception_handler(AuthError)
+    async def auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse(error_body(exc.message, exc.code), status_code=401,
+                            headers={"WWW-Authenticate": "Bearer"})
 
-        # --- helpers ---
-        def _body(self) -> bytes:
-            n = int(self.headers.get("Content-Length") or 0)
-            return self.rfile.read(n) if n else b""
+    def token_of(creds: HTTPAuthorizationCredentials | None) -> str | None:
+        return creds.credentials if creds else None
 
-        def _json(self, code: int, obj: dict) -> None:
-            data = json.dumps(obj).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+    def require_api_key(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
+        if not verify(token_of(creds), s.api_key):
+            raise AuthError("Incorrect or missing API key. Send 'Authorization: Bearer <key>'.")
 
-        def _admin_ok(self) -> bool:
-            if cfg.admin_token and self.headers.get("X-Admin-Token") != cfg.admin_token:
-                self._json(401, {"error": "bad or missing X-Admin-Token"})
-                return False
-            return True
+    def require_admin_key(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
+        if not verify(token_of(creds), s.admin_key or s.api_key):
+            raise AuthError("Incorrect or missing admin key.", "invalid_admin_key")
 
-        def _forward(self, body: bytes | None, reason: str) -> None:
-            if not cfg.upstream:
-                self._json(502, {"error": f"no upstream configured and request was not a replay turn ({reason})"})
-                return
-            try:
-                resp = passthrough.open_upstream(cfg.upstream, self.command, self.path,
-                                                 dict(self.headers.items()), body, cfg.upstream_auth)
-            except Exception as e:  # noqa: BLE001 - report any upstream failure to the caller
-                self._json(502, {"error": f"upstream request failed: {e}"})
-                return
-            self.send_response(resp.status)
-            for k, v in passthrough.response_headers(resp):
-                self.send_header(k, v)
-            self.end_headers()
-            try:
-                while chunk := passthrough.read_chunk(resp):
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            finally:
-                resp.close()
+    async def forward(request: Request, body: bytes, reason: str):
+        if not s.upstream:
+            return JSONResponse(error_body("No upstream configured and the request was not a replay turn "
+                                           f"({reason}).", "no_upstream"), status_code=502)
+        try:
+            return await passthrough.forward(request.app.state.client, s.upstream, request.method,
+                                             request.url.path, request.url.query, request.headers, body,
+                                             s.upstream_auth)
+        except httpx.HTTPError as e:
+            return JSONResponse(error_body(f"Upstream request failed: {e}", "upstream_error"), status_code=502)
 
-        # --- routes ---
-        def do_GET(self):  # noqa: N802
-            path = self.path.split("?")[0]
-            if path == "/health":
-                return self._json(200, {"ok": True})
-            if path == "/admin/state":
-                if not self._admin_ok():
-                    return
-                return self._json(200, {**cfg.state.state(), "haystacks": cfg.summary})
-            if path.rstrip("/") == "/v1/models":
-                if cfg.upstream:
-                    return self._forward(None, "models")
-                return self._json(200, {"object": "list", "data": [{"id": "replay", "object": "model"}]})
-            self._json(404, {"error": "not found"})
+    # ----- open -----
+    @app.get("/health")
+    def health() -> dict:
+        return {"ok": True}
 
-        def do_POST(self):  # noqa: N802
-            path = self.path.split("?")[0]
-            body = self._body()
-            if path == "/admin/start":
-                if not self._admin_ok():
-                    return
-                try:
-                    hid = json.loads(body or b"{}").get("haystack_id", "")
-                    return self._json(200, cfg.state.start(hid))
-                except KeyError:
-                    return self._json(404, {"error": f"unknown haystack_id {hid!r}",
-                                            "known": list(cfg.state.haystacks)})
-            if path == "/admin/stop":
-                if not self._admin_ok():
-                    return
-                return self._json(200, cfg.state.stop())
-            if path.endswith("/chat/completions"):
-                return self._chat(body)
-            self._json(404, {"error": "not found"})
+    # ----- model API (needs the API key) -----
+    @app.get("/v1/models", dependencies=[Depends(require_api_key)])
+    async def models(request: Request):
+        if s.upstream:
+            return await forward(request, b"", "models")
+        return {"object": "list", "data": [{"id": "replay", "object": "model"}]}
 
-        def _chat(self, body: bytes) -> None:
-            try:
-                req = json.loads(body)
-                messages = req["messages"]
-            except (ValueError, KeyError, TypeError):
-                return self._forward(body, "unparseable body")  # let the real endpoint complain
-            decision, reply, info = cfg.state.decide(messages)
-            cfg.log({"decision": decision, "path": self.path, "model": req.get("model"),
-                     "stream": bool(req.get("stream")), **info})
-            if decision not in (MATCH, REPEAT):
-                return self._forward(body, info.get("reason", "unmatched"))
-            model = req.get("model") or "replay"
-            usage = usage_estimate(messages, reply)
-            if req.get("stream"):
-                include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                for frame in sse_events(model, reply, cfg.chunk_chars, usage if include_usage else None):
-                    self.wfile.write(frame.encode("utf-8"))
-                    self.wfile.flush()
-                    if cfg.delay_ms:
-                        time.sleep(cfg.delay_ms / 1000)
-            else:
-                self._json(200, completion_json(model, reply, usage))
+    @app.post("/v1/chat/completions", dependencies=[Depends(require_api_key)])
+    async def chat(request: Request):
+        body = await request.body()
+        try:
+            req = json.loads(body)
+            messages = req["messages"]
+            if not isinstance(messages, list):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):
+            return await forward(request, body, "unparseable body")  # let the real endpoint complain
+        decision, reply, info = s.state.decide(messages)
+        log({"decision": decision, "path": request.url.path, "model": req.get("model"),
+             "stream": bool(req.get("stream")), **info})
+        if decision not in (MATCH, REPEAT):
+            return await forward(request, body, info.get("reason", "unmatched"))
 
-    return Handler
+        model = req.get("model") or "replay"
+        usage = usage_estimate(messages, reply)
+        if not req.get("stream"):
+            return completion_json(model, reply, usage)
+        include_usage = bool((req.get("stream_options") or {}).get("include_usage"))
 
+        async def frames():
+            for frame in sse_events(model, reply, s.chunk_chars, usage if include_usage else None):
+                yield frame.encode("utf-8")
+                if s.delay_ms:
+                    await asyncio.sleep(s.delay_ms / 1000)
 
-def build_server(host: str, port: int, cfg: Config) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer((host, port), make_handler(cfg))
-    srv.daemon_threads = True
-    return srv
+        return StreamingResponse(frames(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    # ----- admin (needs the admin key, or the API key if there is no separate admin key) -----
+    @app.post("/admin/start", dependencies=[Depends(require_admin_key)])
+    def admin_start(body: StartRequest):
+        try:
+            return s.state.start(body.haystack_id)
+        except KeyError:
+            return JSONResponse(error_body(f"Unknown haystack_id {body.haystack_id!r}. "
+                                           f"Known: {list(s.state.haystacks)}", "unknown_haystack"),
+                                status_code=404)
+
+    @app.post("/admin/stop", dependencies=[Depends(require_admin_key)])
+    def admin_stop():
+        return s.state.stop()
+
+    @app.get("/admin/state", dependencies=[Depends(require_admin_key)])
+    def admin_state():
+        return {**s.state.state(), "haystacks": s.summary or []}
+
+    return app
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -216,12 +191,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--upstream", default=None, help="base URL of the real model endpoint for passthrough, "
-                                                       "e.g. http://127.0.0.1:9000 (no trailing /v1 needed if the "
-                                                       "client already sends /v1/... paths)")
+    ap.add_argument("--upstream", default=None,
+                    help="base URL of the real model endpoint for passthrough, e.g. http://127.0.0.1:9000")
     ap.add_argument("--upstream-auth-env", default=None,
                     help="name of an env var holding the Authorization header value to send upstream")
-    ap.add_argument("--admin-token-env", default=None, help="name of an env var holding the admin token")
+    ap.add_argument("--api-key-env", default=DEFAULT_API_KEY_ENV, help="env var holding the static API key")
+    ap.add_argument("--admin-key-env", default=DEFAULT_ADMIN_KEY_ENV, help="env var holding a separate admin key")
+    ap.add_argument("--no-auth", action="store_true", help="disable authentication (local testing only)")
+    ap.add_argument("--gen-key", action="store_true", help="print a new random API key and exit")
     ap.add_argument("--log-file", type=Path, default=None, help="append one JSON line per decision (default: stderr)")
     ap.add_argument("--max-wrap", type=int, default=1500)
     ap.add_argument("--min-contain", type=int, default=30)
@@ -230,29 +207,44 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-dataset", action="store_true", help="print a summary of the dataset and exit")
     args = ap.parse_args(argv)
 
+    if args.gen_key:
+        print(generate_key())
+        return 0
+
     haystacks = load_haystacks(args.dataset)
     summary = summarize(haystacks)
     if args.check_dataset:
         print(json.dumps(summary, indent=2))
         return 0
 
+    api_key = None if args.no_auth else os.environ.get(args.api_key_env)
+    admin_key = None if args.no_auth else os.environ.get(args.admin_key_env)
+    if not args.no_auth:
+        if not api_key:
+            print(f"No API key. Set {args.api_key_env} (make one with --gen-key), or use --no-auth for local "
+                  f"testing.", file=sys.stderr)
+            return 2
+        try:
+            validate_key_strength(api_key, args.api_key_env)
+            if admin_key:
+                validate_key_strength(admin_key, args.admin_key_env)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
+
     if args.log_file:
         args.log_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg = Config(
+    app = create_app(Settings(
         state=ReplayState(haystacks, args.max_wrap, args.min_contain),
         upstream=args.upstream,
         upstream_auth=os.environ.get(args.upstream_auth_env) if args.upstream_auth_env else None,
-        admin_token=os.environ.get(args.admin_token_env) if args.admin_token_env else None,
-        log_file=args.log_file, chunk_chars=args.chunk_chars, delay_ms=args.delay_ms, summary=summary,
-    )
-    srv = build_server(args.host, args.port, cfg)
-    print(f"llm_endpoint listening on http://{args.host}:{srv.server_address[1]} | "
-          f"{len(haystacks)} haystacks | upstream: {args.upstream or 'NONE (unmatched requests get 502)'}",
-          file=sys.stderr, flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        api_key=api_key, admin_key=admin_key, log_file=args.log_file,
+        chunk_chars=args.chunk_chars, delay_ms=args.delay_ms, summary=summary,
+    ))
+    print(f"llm_endpoint on http://{args.host}:{args.port} | {len(haystacks)} haystacks | "
+          f"auth: {'OFF' if args.no_auth else ('API key + separate admin key' if admin_key else 'API key')} | "
+          f"upstream: {args.upstream or 'NONE (unmatched requests get 502)'}", file=sys.stderr, flush=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
     return 0
 
 

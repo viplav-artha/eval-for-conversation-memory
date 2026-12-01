@@ -1,36 +1,37 @@
-"""Forward a request we do not replay to the real model endpoint, streaming the answer back untouched."""
+"""Forward a request we do not replay to the real model endpoint and stream its answer back untouched.
+
+The client's own `Authorization` header (the key for THIS server) is never sent upstream. If an upstream
+key is configured it is sent instead; otherwise no Authorization header goes upstream at all.
+"""
 from __future__ import annotations
 
-import urllib.error
-import urllib.request
+import httpx
+from starlette.background import BackgroundTask
+from starlette.responses import StreamingResponse
 
 # headers that must not be copied between the two HTTP hops
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
+STRIP_FROM_REQUEST = HOP_BY_HOP | {"authorization"}
 
 
-def open_upstream(base_url: str, method: str, path: str, headers: dict[str, str], body: bytes | None,
-                  auth_header: str | None, timeout: float = 600.0):
-    """Open the upstream request. HTTP errors (4xx/5xx) are returned as responses, not raised."""
-    req = urllib.request.Request(base_url.rstrip("/") + path, data=body, method=method)
-    for k, v in headers.items():
-        if k.lower() not in HOP_BY_HOP:
-            req.add_header(k, v)
-    if auth_header:
-        req.remove_header("Authorization")
-        req.add_header("Authorization", auth_header)
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        return e  # HTTPError is itself a readable response with .status and .headers
+def request_headers(incoming, upstream_auth: str | None) -> dict[str, str]:
+    out = {k: v for k, v in incoming.items() if k.lower() not in STRIP_FROM_REQUEST}
+    if upstream_auth:
+        out["Authorization"] = upstream_auth
+    return out
 
 
-def response_headers(resp) -> list[tuple[str, str]]:
-    return [(k, v) for k, v in resp.headers.items() if k.lower() not in HOP_BY_HOP]
+def response_headers(headers) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
 
 
-def read_chunk(resp) -> bytes:
-    """Read whatever is available now (keeps SSE streaming live)."""
-    if hasattr(resp, "read1"):
-        return resp.read1(65536)
-    return resp.read(65536)
+async def forward(client: httpx.AsyncClient, base_url: str, method: str, path: str, query: str,
+                  incoming_headers, body: bytes, upstream_auth: str | None) -> StreamingResponse:
+    url = base_url.rstrip("/") + path + (("?" + query) if query else "")
+    req = client.build_request(method, url, headers=request_headers(incoming_headers, upstream_auth),
+                               content=body or None)
+    resp = await client.send(req, stream=True)
+    # aiter_raw: pass the bytes exactly as received, so Content-Encoding from upstream stays correct
+    return StreamingResponse(resp.aiter_raw(), status_code=resp.status_code,
+                             headers=response_headers(resp.headers), background=BackgroundTask(resp.aclose))
