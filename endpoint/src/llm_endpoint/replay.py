@@ -69,6 +69,18 @@ class ReplayState:
         with self._lock:
             return self._state_unlocked()
 
+    def peek(self) -> dict | None:
+        """The next expected turn, without advancing. None if no haystack is active."""
+        with self._lock:
+            if self.active is None:
+                return None
+            pairs = self.active.pairs
+            base = {"active": self.active.haystack_id, "total_turns": len(pairs)}
+            if self.next >= len(pairs):
+                return {**base, "turn": None, "done": True, "user": None, "expected_reply": None}
+            p = pairs[self.next]
+            return {**base, "turn": self.next, "done": False, "user": p.user, "expected_reply": p.assistant}
+
     def _state_unlocked(self) -> dict:
         return {
             "active": self.active.haystack_id if self.active else None,

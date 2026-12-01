@@ -268,6 +268,44 @@ class ReplayOverHttpTests(AppTestCase):
         self.assertEqual(r.json()["auth_seen"], "Bearer real-upstream-key")
 
 
+class AdminNextAndDocsTests(AppTestCase):
+    def test_next_previews_without_advancing(self):
+        self.assertEqual(self.client.get("/admin/next", headers=ADMIN).status_code, 409)  # nothing active yet
+        self.client.post("/admin/start", headers=ADMIN, json={"haystack_id": "H1"})
+        for _ in range(2):  # asking twice must not move the pointer
+            r = self.client.get("/admin/next", headers=ADMIN).json()
+            self.assertEqual((r["turn"], r["user"], r["expected_reply"], r["done"]),
+                             (0, LONG_A, "Reply A\nwith a newline", False))
+        self.assertEqual(self.client.get("/admin/state", headers=ADMIN).json()["next_turn"], 0)
+        # replaying the previewed text really returns the previewed reply
+        self.assertEqual(self.chat(r["user"]).json()["choices"][0]["message"]["content"], r["expected_reply"])
+        self.assertEqual(self.client.get("/admin/next", headers=ADMIN).json()["turn"], 1)
+
+    def test_next_requires_admin_key_and_reports_done(self):
+        self.assertEqual(self.client.get("/admin/next", headers=BEARER).status_code, 401)
+        self.client.post("/admin/start", headers=ADMIN, json={"haystack_id": "H1"})
+        for text in (LONG_A, "ok", LONG_B):
+            self.chat(text)
+        r = self.client.get("/admin/next", headers=ADMIN).json()
+        self.assertEqual((r["done"], r["turn"], r["user"]), (True, None, None))
+
+    def test_docs_describe_every_route(self):
+        spec = self.app.openapi()
+        chat = spec["paths"]["/v1/chat/completions"]["post"]
+        self.assertTrue(chat["requestBody"]["required"])
+        self.assertIn("example", chat["requestBody"]["content"]["application/json"])
+        self.assertEqual({"200", "401", "502"}, set(chat["responses"]) - {"422"})
+        self.assertIn("text/event-stream", chat["responses"]["200"]["content"])
+        for path, ops in spec["paths"].items():
+            for method, op in ops.items():
+                ok = op["responses"]["200"]["content"]
+                self.assertTrue(ok, f"{method} {path} has no documented 200 response")
+                if path.startswith("/admin"):
+                    self.assertIn("401", op["responses"], f"{method} {path}")
+        self.assertIn("StateResponse", str(spec["paths"]["/admin/start"]["post"]["responses"]["200"]))
+        self.assertTrue(self.client.get("/docs").status_code == 200)
+
+
 class NoUpstreamTests(unittest.TestCase):
     def test_unmatched_gets_502_json(self):
         with tempfile.TemporaryDirectory() as d:

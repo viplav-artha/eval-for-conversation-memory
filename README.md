@@ -26,7 +26,7 @@ already in the repo, so the original download is not needed for this.
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e endpoint
 
-python -m unittest discover -s endpoint/tests -v     # 24 tests, includes a replay of all 5 real haystacks
+python -m unittest discover -s endpoint/tests -v     # 27 tests, includes a replay of all 5 real haystacks
 python -m llm_endpoint.server --check-dataset        # what each haystack looks like
 ```
 
@@ -42,7 +42,20 @@ python -m llm_endpoint.server --port 8765 &         # add --upstream <real endpo
 
 Clients send `Authorization: Bearer $LLM_ENDPOINT_API_KEY`. `/health` is open. Optionally set
 `LLM_ENDPOINT_ADMIN_KEY` to protect `/admin/*` with a different key (the normal key then does not open it).
-Interactive docs with an "Authorize" button are at http://127.0.0.1:8765/docs.
+
+### Test it in the browser (http://127.0.0.1:8765/docs)
+
+1. Click **Authorize**, paste the key (just the key, no "Bearer"), click **Authorize**, then **Close**.
+2. `POST /admin/start` -> **Try it out**, body `{"haystack_id": "H1"}`, **Execute**.
+3. `GET /admin/next` -> **Execute**. Copy the `user` text. This route only looks, it never advances.
+4. `POST /v1/chat/completions` -> **Try it out**. In the body, replace the placeholder in `content` with that
+   `user` text, **Execute**. The reply is the dataset's original assistant text (same as `expected_reply`).
+5. `GET /admin/next` again shows turn 1; `GET /admin/state` shows `stats.match` going up.
+   Sending any other text returns 502 (no upstream) or goes upstream if `--upstream` is set.
+
+Every route lists its possible responses (200, 401, 404, 409, 502) with examples on that page.
+
+The same flow with curl:
 
 ```bash
 H="Authorization: Bearer $LLM_ENDPOINT_API_KEY"

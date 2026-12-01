@@ -41,7 +41,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import passthrough
 from .auth import AuthError, generate_key, validate_key_strength, verify
@@ -67,7 +67,92 @@ class Settings:
 
 
 class StartRequest(BaseModel):
-    haystack_id: str
+    haystack_id: str = Field(description="One of H1..H5 (see GET /admin/state for the list)", examples=["H1"])
+
+
+# ---- models that exist only so /docs can show what each route returns ----
+class ErrorDetail(BaseModel):
+    message: str
+    type: str = "invalid_request_error"
+    code: str
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorDetail
+
+
+class HealthResponse(BaseModel):
+    ok: bool
+
+
+class StateResponse(BaseModel):
+    active: str | None = Field(description="Haystack being replayed, or null when idle")
+    next_turn: int = Field(description="Index of the next haystack turn the server expects")
+    total_turns: int
+    done: bool = Field(description="True once every turn of the active haystack has been replayed")
+    stats: dict[str, int] = Field(description="Counters: match, repeat, passthrough_unmatched, ...")
+
+
+class AdminStateResponse(StateResponse):
+    haystacks: list[dict] = Field(description="Summary of every haystack in the dataset")
+
+
+class NextTurnResponse(BaseModel):
+    active: str
+    turn: int | None = Field(description="Index of the next turn, null when done")
+    total_turns: int
+    done: bool
+    user: str | None = Field(description="The user message the server expects next. Paste this into the chat route.")
+    expected_reply: str | None = Field(description="The assistant reply the server will return for it")
+
+
+_R401 = {"model": ErrorResponse, "description": "Missing or wrong API key"}
+_R401_ADMIN = {"model": ErrorResponse, "description": "Missing or wrong admin key"}
+
+CHAT_REQUEST_BODY = {
+    "required": True,
+    "content": {"application/json": {
+        "schema": {
+            "type": "object", "required": ["messages"], "additionalProperties": True,
+            "properties": {
+                "model": {"type": "string", "description": "Echoed back in the reply"},
+                "messages": {"type": "array", "description": "The conversation. The LAST user message is matched "
+                                                              "against the next haystack turn.",
+                             "items": {"type": "object", "required": ["role", "content"], "properties": {
+                                 "role": {"type": "string", "enum": ["system", "user", "assistant", "tool"]},
+                                 "content": {"type": "string"}}}},
+                "stream": {"type": "boolean", "default": False, "description": "true = server-sent events"},
+                "stream_options": {"type": "object", "properties": {"include_usage": {"type": "boolean"}}},
+            }},
+        "example": {"model": "replay", "stream": False,
+                    "messages": [{"role": "user",
+                                  "content": "<paste the 'user' text from GET /admin/next here>"}]},
+    }},
+}
+
+CHAT_RESPONSES = {
+    200: {"description": "The stored assistant reply for the matched haystack turn (JSON, or text/event-stream when "
+                         "stream=true). A request that is not the next turn is forwarded to the upstream and its "
+                         "answer is returned instead.",
+          "content": {
+              "application/json": {"example": {
+                  "id": "chatcmpl-replay-0123456789abcdef", "object": "chat.completion", "created": 1796103656,
+                  "model": "replay",
+                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello! How can I assist you today?"},
+                               "finish_reason": "stop"}],
+                  "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}}},
+              "text/event-stream": {"example":
+                  'data: {"id": "chatcmpl-replay-0123456789abcdef", "object": "chat.completion.chunk", "model": "replay", '
+                  '"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]}\n\n'
+                  'data: {"id": "chatcmpl-replay-0123456789abcdef", "object": "chat.completion.chunk", "model": "replay", '
+                  '"choices": [{"index": 0, "delta": {"content": "Hello! How can I assist you today?"}, "finish_reason": null}]}\n\n'
+                  'data: {"id": "chatcmpl-replay-0123456789abcdef", "object": "chat.completion.chunk", "model": "replay", '
+                  '"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'
+                  'data: [DONE]\n\n'}}},
+    401: _R401,
+    502: {"model": ErrorResponse, "description": "Not a replay turn and there is no upstream (code no_upstream), "
+                                                 "or the upstream request failed (code upstream_error)"},
+}
 
 
 def error_body(message: str, code: str) -> dict:
@@ -124,19 +209,33 @@ def create_app(s: Settings) -> FastAPI:
             return JSONResponse(error_body(f"Upstream request failed: {e}", "upstream_error"), status_code=502)
 
     # ----- open -----
-    @app.get("/health")
+    @app.get("/health", response_model=HealthResponse, summary="Is the server up? (no key needed)")
     def health() -> dict:
         return {"ok": True}
 
     # ----- model API (needs the API key) -----
-    @app.get("/v1/models", dependencies=[Depends(require_api_key)])
+    @app.get("/v1/models", dependencies=[Depends(require_api_key)], summary="List models",
+             responses={200: {"description": "The upstream's model list if there is an upstream, otherwise a "
+                                             "one-model list.",
+                              "content": {"application/json": {"example": {
+                                  "object": "list", "data": [{"id": "replay", "object": "model"}]}}}},
+                        401: _R401, 502: {"model": ErrorResponse, "description": "Upstream request failed"}})
     async def models(request: Request):
         if s.upstream:
             return await forward(request, b"", "models")
         return {"object": "list", "data": [{"id": "replay", "object": "model"}]}
 
-    @app.post("/v1/chat/completions", dependencies=[Depends(require_api_key)])
+    @app.post("/v1/chat/completions", dependencies=[Depends(require_api_key)], openapi_extra={
+              "requestBody": CHAT_REQUEST_BODY}, responses=CHAT_RESPONSES,
+              summary="Chat completion: replay the next haystack turn, or pass through")
     async def chat(request: Request):
+        """OpenAI-compatible chat completions.
+
+        If the last user message is the next turn of the active haystack, the dataset's original assistant
+        reply is returned and the pointer advances. Anything else (compaction prompts, the final question)
+        is forwarded to the upstream model. Start a haystack first with `POST /admin/start`, and use
+        `GET /admin/next` to see which user message to send.
+        """
         body = await request.body()
         try:
             req = json.loads(body)
@@ -166,7 +265,9 @@ def create_app(s: Settings) -> FastAPI:
         return StreamingResponse(frames(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     # ----- admin (needs the admin key, or the API key if there is no separate admin key) -----
-    @app.post("/admin/start", dependencies=[Depends(require_admin_key)])
+    @app.post("/admin/start", dependencies=[Depends(require_admin_key)], response_model=StateResponse,
+              summary="Start replaying a haystack from turn 0",
+              responses={401: _R401_ADMIN, 404: {"model": ErrorResponse, "description": "Unknown haystack_id"}})
     def admin_start(body: StartRequest):
         try:
             return s.state.start(body.haystack_id)
@@ -175,13 +276,28 @@ def create_app(s: Settings) -> FastAPI:
                                            f"Known: {list(s.state.haystacks)}", "unknown_haystack"),
                                 status_code=404)
 
-    @app.post("/admin/stop", dependencies=[Depends(require_admin_key)])
+    @app.post("/admin/stop", dependencies=[Depends(require_admin_key)], response_model=StateResponse,
+              summary="Stop replaying (everything passes through)", responses={401: _R401_ADMIN})
     def admin_stop():
         return s.state.stop()
 
-    @app.get("/admin/state", dependencies=[Depends(require_admin_key)])
+    @app.get("/admin/state", dependencies=[Depends(require_admin_key)], response_model=AdminStateResponse,
+             summary="Pointer, totals, counters and the list of haystacks", responses={401: _R401_ADMIN})
     def admin_state():
         return {**s.state.state(), "haystacks": s.summary or []}
+
+    @app.get("/admin/next", dependencies=[Depends(require_admin_key)], response_model=NextTurnResponse,
+             summary="Show the next user message the server expects (does not advance)",
+             responses={401: _R401_ADMIN,
+                        409: {"model": ErrorResponse, "description": "No haystack is active. Call /admin/start first."}})
+    def admin_next():
+        """Copy `user` into the body of `POST /v1/chat/completions` to replay this turn.
+        This route only looks; it never moves the pointer."""
+        nxt = s.state.peek()
+        if nxt is None:
+            return JSONResponse(error_body("No haystack is active. Call POST /admin/start first.", "no_active_haystack"),
+                                status_code=409)
+        return nxt
 
     return app
 
